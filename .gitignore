@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.env.local
+node_modules/
+dist/
+.vite/
+backend/storage/screenshots/*
+!backend/storage/screenshots/.gitkeep
+*.sqlite
+*.sqlite-journal
+.DS_Store
+.idea/
+.vscode/

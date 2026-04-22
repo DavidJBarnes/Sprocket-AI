@@ -1,0 +1,53 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sprocket}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sprocket}
+      POSTGRES_DB: ${POSTGRES_DB:-sprocket}
+    volumes:
+      - sprocket_db:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sprocket}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build: ./backend
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      SPROCKET_SECRET_KEY: ${SPROCKET_SECRET_KEY}
+      SPROCKET_AGENT_MODEL: ${SPROCKET_AGENT_MODEL:-claude-sonnet-4-6}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-sprocket}:${POSTGRES_PASSWORD:-sprocket}@db:5432/${POSTGRES_DB:-sprocket}
+      SPROCKET_STORAGE_DIR: /app/storage
+    volumes:
+      - ./backend:/app
+      - sprocket_storage:/app/storage
+    ports:
+      - "8000:8000"
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      - backend
+    environment:
+      VITE_API_BASE: http://localhost:8000
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    ports:
+      - "5173:5173"
+    command: npm run dev -- --host 0.0.0.0
+
+volumes:
+  sprocket_db:
+  sprocket_storage:
