@@ -15,6 +15,7 @@ from app.config import settings
 from app.db import SessionLocal
 from app.events import bus
 from app.models import Credential, Job, Run, RunStatus, RunStep
+from app.schemas import compute_run_cost
 from app.vault import decrypt
 
 log = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ class Orchestrator:
 
             run = await session.get(Run, run_id)
             run.status = RunStatus.running.value
+            run.agent_model = settings.sprocket_agent_model
             await session.commit()
 
         await bus.publish(run_id, {"event": "status", "data": '{"status":"running"}'})
@@ -103,9 +105,30 @@ class Orchestrator:
         outcome: dict[str, Any]
         try:
             async with async_playwright() as p:
-                browser = await p.chromium.launch(headless=True)
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--disable-setuid-sandbox",
+                    ],
+                )
                 context = await browser.new_context(
                     viewport={"width": settings.agent_viewport_width, "height": settings.agent_viewport_height},
+                    user_agent=(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/124.0.0.0 Safari/537.36"
+                    ),
+                    locale="en-US",
+                    timezone_id="America/Chicago",
+                    extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                )
+                # Mask webdriver flag that sites use for headless detection
+                await context.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
                 )
                 page = await context.new_page()
                 try:
@@ -126,15 +149,22 @@ class Orchestrator:
             outcome = {"status": "error", "error": f"{type(e).__name__}: {e}"}
 
         duration_ms = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
+        inp = outcome.get("input_tokens")
+        out = outcome.get("output_tokens")
+        cost = compute_run_cost(settings.sprocket_agent_model, inp, out)
         if outcome["status"] == "success":
-            await self._finalize(run_id, RunStatus.success, duration_ms=duration_ms, result=outcome.get("data"))
+            await self._finalize(run_id, RunStatus.success, duration_ms=duration_ms,
+                                 result=outcome.get("data"), input_tokens=inp, output_tokens=out, cost_usd=cost)
         else:
-            await self._finalize(run_id, RunStatus.error, duration_ms=duration_ms, error=outcome.get("error"))
+            await self._finalize(run_id, RunStatus.error, duration_ms=duration_ms,
+                                 error=outcome.get("error"), input_tokens=inp, output_tokens=out, cost_usd=cost)
 
         self._cancel_flags.pop(run_id, None)
 
     async def _finalize(self, run_id: int, status: RunStatus, *, duration_ms: int | None = None,
-                        result: Any = None, error: str | None = None) -> None:
+                        result: Any = None, error: str | None = None,
+                        input_tokens: int | None = None, output_tokens: int | None = None,
+                        cost_usd: float | None = None) -> None:
         async with SessionLocal() as session:
             run = await session.get(Run, run_id)
             run.status = status.value
@@ -142,6 +172,9 @@ class Orchestrator:
             run.duration_ms = duration_ms
             run.error = error
             run.result = result if isinstance(result, dict) else ({"value": result} if result is not None else None)
+            run.input_tokens = input_tokens
+            run.output_tokens = output_tokens
+            run.cost_usd = cost_usd
             await session.commit()
         await bus.publish(run_id, {
             "event": "status",

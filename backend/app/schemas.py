@@ -3,6 +3,21 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+_MODEL_COSTS: dict[str, tuple[float, float]] = {
+    "claude-opus-4-7": (15.0, 75.0),
+    "claude-sonnet-4-6": (3.0, 15.0),
+    "claude-haiku-4-5": (0.80, 4.0),
+}
+
+
+def compute_run_cost(model: str | None, input_tokens: int | None, output_tokens: int | None) -> float | None:
+    if not model or input_tokens is None or output_tokens is None:
+        return None
+    for key, (cin, cout) in _MODEL_COSTS.items():
+        if key in model:
+            return round((input_tokens * cin + output_tokens * cout) / 1_000_000, 6)
+    return None
+
 
 class CredentialBase(BaseModel):
     name: str
@@ -66,6 +81,7 @@ class JobOut(JobBase):
     last_run: LastRunSummary | None = None
     total_runs: int = 0
     success_rate: int = 0
+    total_cost_usd: float | None = None
 
 
 class RunStepOut(BaseModel):
@@ -91,6 +107,10 @@ class RunOut(BaseModel):
     error: str | None
     result: dict[str, Any] | None
     steps: list[RunStepOut] = Field(default_factory=list)
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    agent_model: str | None = None
+    cost_usd: float | None = None
 
 
 class RunSummary(BaseModel):
@@ -102,6 +122,7 @@ class RunSummary(BaseModel):
     started_at: datetime
     duration_ms: int | None
     step_count: int
+    cost_usd: float | None = None
 
 
 class Settings(BaseModel):

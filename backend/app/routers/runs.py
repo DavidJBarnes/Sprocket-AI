@@ -41,6 +41,7 @@ async def list_runs(limit: int = 50, job_id: int | None = None, session: AsyncSe
             started_at=r.started_at,
             duration_ms=r.duration_ms,
             step_count=sc or 0,
+            cost_usd=r.cost_usd,
         )
         for r, name, sc in rows
     ]

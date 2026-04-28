@@ -1,17 +1,15 @@
-"""Claude tool-use loop driving a Playwright browser session.
-
-Keeps the LLM context small by summarizing page state after each tool call
-rather than dumping the full DOM.
-"""
+"""Claude tool-use loop driving a Playwright browser session."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
 from anthropic import AsyncAnthropic
-from playwright.async_api import Page
+from playwright.async_api import Error as PWError, Page
 
 from app.agent.tools import TOOL_DEFINITIONS, ToolExecutor
 from app.config import settings
@@ -39,24 +37,34 @@ with the reason. Do not loop forever.
 async def _page_snapshot(page: Page) -> str:
     try:
         url = page.url
-        title = await page.title()
-        # Compact text snapshot of interactive elements
-        text = await page.evaluate(
-            """() => {
+        t0 = time.monotonic()
+
+        # Wait for the page to be at least networkidle or committed so
+        # body.textContent is stable and doesn't block on ongoing fetches.
+        try:
+            await asyncio.wait_for(
+                page.wait_for_load_state("domcontentloaded"),
+                timeout=8,
+            )
+        except Exception:
+            pass  # best-effort; proceed with current state
+
+        title = await asyncio.wait_for(page.title(), timeout=5)
+
+        # Use textContent (no reflow) instead of innerText (forces layout recalc).
+        # Grab from <main> / <body> — whichever gives content first.
+        body_preview = await asyncio.wait_for(
+            page.evaluate("""() => {
+                const root = document.querySelector('main') || document.body;
+                return (root.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 2000);
+            }"""),
+            timeout=8,
+        )
+
+        # Interactive elements — textContent on labels is safe from reflow too.
+        elements = await asyncio.wait_for(
+            page.evaluate("""() => {
                 const seen = new Set();
-                const pick = (el) => {
-                    const role = el.getAttribute('role') || el.tagName.toLowerCase();
-                    const label =
-                        el.getAttribute('aria-label') ||
-                        (el.labels && el.labels[0] && el.labels[0].innerText) ||
-                        el.innerText || el.value || el.placeholder || '';
-                    const trimmed = (label || '').trim().slice(0, 80);
-                    if (!trimmed) return null;
-                    const key = role + '|' + trimmed;
-                    if (seen.has(key)) return null;
-                    seen.add(key);
-                    return `${role}: ${trimmed}`;
-                };
                 const nodes = document.querySelectorAll(
                     'a,button,input,textarea,select,[role=button],[role=link],[role=textbox]'
                 );
@@ -64,20 +72,35 @@ async def _page_snapshot(page: Page) -> str:
                 for (const n of nodes) {
                     const rect = n.getBoundingClientRect();
                     if (rect.width === 0 || rect.height === 0) continue;
-                    const d = pick(n);
-                    if (d) out.push(d);
-                    if (out.length >= 50) break;
+                    const role = n.getAttribute('role') || n.tagName.toLowerCase();
+                    const label = (
+                        n.getAttribute('aria-label') ||
+                        n.getAttribute('placeholder') ||
+                        n.getAttribute('value') ||
+                        n.textContent || ''
+                    ).trim().slice(0, 80);
+                    if (!label) continue;
+                    const key = role + '|' + label;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    out.push(`${role}: ${label}`);
+                    if (out.length >= 40) break;
                 }
                 return out.join('\\n');
-            }"""
+            }"""),
+            timeout=8,
         )
-        body_preview = await page.evaluate("() => (document.body.innerText || '').slice(0, 1500)")
+
+        elapsed = time.monotonic() - t0
+        log.info("snapshot OK url=%s title=%r elapsed=%.2fs", url, title[:60], elapsed)
         return (
-            f"URL: {url}\nTitle: {title}\n\nInteractive elements:\n{text}\n\n"
+            f"URL: {url}\nTitle: {title}\n\n"
+            f"Interactive elements:\n{elements}\n\n"
             f"Body preview:\n{body_preview}"
         )
     except Exception as e:
-        return f"(could not read page: {e})"
+        log.warning("snapshot failed url=%s error=%s", page.url, e)
+        return f"URL: {page.url}\n(snapshot failed: {e})"
 
 
 async def run_agent_loop(
@@ -90,19 +113,26 @@ async def run_agent_loop(
     is_cancelled,
     screenshots_dir: Path,
 ) -> dict[str, Any]:
-    """Execute the agent loop. Calls `on_step(action, detail, result, screenshot_path|None)`
-    for each completed step. Returns {'status': 'success'|'error', 'data': ..., 'error': ...}."""
+    """Drive the browser with Claude tool-use until the goal is done or max_steps reached."""
 
     if not settings.anthropic_api_key:
         raise RuntimeError("ANTHROPIC_API_KEY is not set")
 
-    client = AsyncAnthropic(api_key=settings.anthropic_api_key)
+    client = AsyncAnthropic(api_key=settings.anthropic_api_key, timeout=90.0)
     executor = ToolExecutor(page, credential)
 
-    # Seed with initial navigation and snapshot
+    total_input_tokens = 0
+    total_output_tokens = 0
+
+    def _tok() -> dict[str, int]:
+        return {"input_tokens": total_input_tokens, "output_tokens": total_output_tokens}
+
+    # ── Seed: navigate to start URL ──────────────────────────────────────────
+    log.info("run starting goal=%r start_url=%s", goal[:60], start_url)
     await page.goto(start_url, wait_until="domcontentloaded", timeout=30_000)
     await on_step("navigate", start_url, "Loaded start URL", await _screenshot(page, screenshots_dir, 0))
 
+    initial_snapshot = await _page_snapshot(page)
     messages: list[dict[str, Any]] = [
         {
             "role": "user",
@@ -110,16 +140,19 @@ async def run_agent_loop(
                 f"Goal: {goal}\n"
                 f"Start URL: {start_url}\n"
                 f"Credential attached: {'yes' if credential else 'no'}\n\n"
-                f"Initial page state:\n{await _page_snapshot(page)}"
+                f"Initial page state:\n{initial_snapshot}"
             ),
         }
     ]
 
     step_no = 1
-    for _ in range(settings.agent_max_steps):
+    for iteration in range(settings.agent_max_steps):
         if is_cancelled():
-            return {"status": "error", "error": "Cancelled"}
+            return {"status": "error", "error": "Cancelled", **_tok()}
 
+        # ── Call Claude ───────────────────────────────────────────────────────
+        log.info("calling Claude iteration=%d step_no=%d msgs=%d", iteration, step_no, len(messages))
+        t0 = time.monotonic()
         resp = await client.messages.create(
             model=settings.sprocket_agent_model,
             max_tokens=2048,
@@ -127,6 +160,11 @@ async def run_agent_loop(
             tools=TOOL_DEFINITIONS,
             messages=messages,
         )
+        log.info("Claude responded in %.2fs stop_reason=%s", time.monotonic() - t0, resp.stop_reason)
+
+        if resp.usage:
+            total_input_tokens += resp.usage.input_tokens or 0
+            total_output_tokens += resp.usage.output_tokens or 0
 
         tool_uses = [b for b in resp.content if b.type == "tool_use"]
         text_blocks = [b for b in resp.content if b.type == "text"]
@@ -135,11 +173,13 @@ async def run_agent_loop(
 
         if resp.stop_reason != "tool_use" or not tool_uses:
             reason = text_blocks[0].text if text_blocks else "no tool call issued"
-            return {"status": "error", "error": f"Agent stopped without calling a tool: {reason}"}
+            log.warning("agent stopped: %s", reason[:200])
+            return {"status": "error", "error": f"Agent stopped without calling a tool: {reason}", **_tok()}
 
         tool_results_block: list[dict[str, Any]] = []
 
         for tu in tool_uses:
+            log.info("executing tool=%s input=%s", tu.name, json.dumps(tu.input or {})[:120])
             try:
                 detail, result, action = await executor.run(tu.name, tu.input or {})
                 screenshot_path = None
@@ -147,12 +187,14 @@ async def run_agent_loop(
                     screenshot_path = await _screenshot(page, screenshots_dir, step_no)
 
                 await on_step(action, detail, result, screenshot_path)
+                log.info("tool done action=%s result=%r", action, result[:80])
 
                 if executor.done:
-                    return {"status": "success", "data": executor.done_data, "summary": executor.done_summary}
+                    return {"status": "success", "data": executor.done_data, "summary": executor.done_summary, **_tok()}
                 if executor.failed:
-                    return {"status": "error", "error": executor.fail_reason}
+                    return {"status": "error", "error": executor.fail_reason, **_tok()}
 
+                log.info("taking page snapshot after tool=%s", action)
                 snapshot = await _page_snapshot(page)
                 tool_results_block.append({
                     "type": "tool_result",
@@ -161,6 +203,11 @@ async def run_agent_loop(
                 })
             except Exception as e:
                 err = f"{type(e).__name__}: {e}"
+                log.warning("tool %s raised: %s", tu.name, err)
+                # Page crash is unrecoverable — bail out immediately
+                if "crashed" in err.lower() or "target closed" in err.lower():
+                    await on_step("error", f"{tu.name} — page crashed", err, None)
+                    return {"status": "error", "error": f"Browser page crashed: {err}", **_tok()}
                 await on_step("error", f"{tu.name}({json.dumps(tu.input or {})[:200]})", err, None)
                 tool_results_block.append({
                     "type": "tool_result",
@@ -173,7 +220,7 @@ async def run_agent_loop(
 
         messages.append({"role": "user", "content": tool_results_block})
 
-    return {"status": "error", "error": f"Max steps ({settings.agent_max_steps}) reached"}
+    return {"status": "error", "error": f"Max steps ({settings.agent_max_steps}) reached", **_tok()}
 
 
 async def _screenshot(page: Page, directory: Path, step_no: int) -> str | None:

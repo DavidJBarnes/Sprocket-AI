@@ -47,12 +47,13 @@ export default function JobDetailView({ job: initialJob, onBack, onNav }) {
           <button style={st.btnSecondary} onClick={() => onNav("job-edit", { job })}>Edit</button>
         </div>
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 16, marginBottom: 28 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 16, marginBottom: 28 }}>
         {[
           { label: "Schedule", value: job.schedule_label || "Manual" },
           { label: "Total Runs", value: job.total_runs },
           { label: "Success Rate", value: `${job.success_rate}%` },
           { label: "Status", value: job.enabled ? "Active" : "Paused" },
+          { label: "Total Cost", value: job.total_cost_usd != null ? `$${job.total_cost_usd.toFixed(4)}` : "—" },
         ].map((x, i) => (
           <div key={i} style={st.card}>
             <div style={{ fontSize: 11, color: t.textFaint, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: 4 }}>{x.label}</div>
@@ -74,7 +75,7 @@ export default function JobDetailView({ job: initialJob, onBack, onNav }) {
           runs.slice(0, 10).map((r) => (
             <HoverCard key={r.id} onClick={() => onNav("run-detail", { run: r, job })} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div style={{ fontSize: 13, color: t.textMuted }}>
-                {timeAgo(r.started_at)} · {r.step_count} steps{r.duration_ms != null ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : ""}
+                {timeAgo(r.started_at)} · {r.step_count} steps{r.duration_ms != null ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : ""}{r.cost_usd != null ? ` · $${r.cost_usd.toFixed(4)}` : ""}
               </div>
               <StatusBadge status={r.status} />
             </HoverCard>

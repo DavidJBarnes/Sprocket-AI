@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import schemas
 from app.db import get_session
 from app.models import Job, Run, RunStatus, RunStep
+from app.schemas import compute_run_cost
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -23,9 +24,14 @@ async def _serialize(session: AsyncSession, job: Job) -> schemas.JobOut:
             select(func.count()).select_from(RunStep).where(RunStep.run_id == last.id)
         )).scalar_one()
 
+    total_cost = (await session.execute(
+        select(func.sum(Run.cost_usd)).where(Run.job_id == job.id)
+    )).scalar_one()
+
     out = schemas.JobOut.model_validate(job)
     out.total_runs = total
     out.success_rate = int(round(100 * successes / total)) if total else 0
+    out.total_cost_usd = float(total_cost) if total_cost is not None else None
     if last:
         out.last_run = schemas.LastRunSummary(
             id=last.id, status=last.status, at=last.started_at, steps=step_count
